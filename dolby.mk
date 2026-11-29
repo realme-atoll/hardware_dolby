@@ -141,8 +141,6 @@ PRODUCT_COPY_FILES += \
 # libcodec2_shim (hardware/lineage/compat) exports the legacy objcpy() symbol
 # imported by c2.dolby.client, which lists it as NEEDED.
 PRODUCT_PACKAGES += \
-    c2.dolby.avc.dec \
-    c2.dolby.avc.sec.dec \
     c2.dolby.client \
     c2.dolby.egl \
     c2.dolby.hevc.dec \
