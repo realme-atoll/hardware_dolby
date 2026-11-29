@@ -12,8 +12,8 @@ Stack
   `libdlbvolaidl` (volume listener), `libswgamedapaidl` (game DAP)
 - Codec2: `vendor.dolby.media.c2-default-service-dax` (AC3/EAC3/EAC3-JOC/AC4)
 - App: XiaomiDolby (Lunaris-based), replaces MusicFX/AudioFX
-- Dolby Vision (optional, `TARGET_INCLUDES_DolbyVision`): HEVC/AVC decoders and
-  HEVC encoder (`c2.dolby.*`), served over AIDL, see "Dolby Vision" below
+- Dolby Vision (optional, `TARGET_INCLUDES_DolbyVision`): HEVC decoders (plain and
+  secure) and HEVC encoder (`c2.dolby.*`), served over AIDL, see "Dolby Vision" below
 
 Blobs
 -----
@@ -77,6 +77,20 @@ App fixes (from halcyon `packages_halcyon_apps_Dolby`):
 - Profile parameters are write-only registers on this DAP (read back 0), so
   the getters read the saved prefs first.
 
+App fixes (this branch):
+- After an audioserver restart the old effect can still report control while
+  every call on it fails, and the sticky service crashed in `applySavedState()`.
+  The effect is recreated once, and the restore gives up quietly if that fails
+  too (`DolbyRepository`).
+- Per-device audio state: on an output device change the service calls
+  `updateSpeakerState()` once for the new route and returns early when the old
+  and new device are the same, instead of snapshotting every removed device.
+  `DolbyViewModel` starts the effect service when device state memory is
+  enabled, not only when the Dolby effect is enabled.
+- The EQ band frequencies match `dax-default.xml`, and 15-band presets and
+  preset import/export work again.
+- AutoEQ: frequency parsing and the cache handling were fixed.
+
 Tuning (marble stock)
 ---------------------
 `configs/dax-default.xml` is the stock marble image's file
@@ -124,11 +138,15 @@ Optional, off by default. Set `TARGET_INCLUDES_DolbyVision := true` before
 
 Blobs: the marble stock image (missi_phone_cn V816.0.14.0.UMRCNXM, Android 14),
 from https://github.com/gm-stuffs/redmi_marble_dump. They are HIDL Codec2 1.0
-blobs: `c2.dolby.{avc.dec,avc.sec.dec,client,egl,hevc.dec,hevc.enc,hevc.sec.dec,store}`,
+blobs: `c2.dolby.{client,egl,hevc.dec,hevc.enc,hevc.sec.dec,store}`,
 `libdolbyvision` and `libdolbyottcameracontrol` (64-bit only). They link the
 plain `libstagefright_foundation`, and none of them lists `libcodec2_shim` or
 `libcodec2_hidl_shim` as NEEDED. `dolby_vision.cfg` is also marble's (Tmax 900)
 and `media_codecs_dolby_vision.xml` is the decoder/encoder list.
+
+The AVC decoders (`c2.dolby.avc.dec`, `c2.dolby.avc.sec.dec`) are not shipped:
+they are not in the codec list, and the stock `c2.dolby.store` only pulls in
+the HEVC component libraries.
 
 The stock services are not used. `media.c2.hal.selection=aidl` on 6.6 makes
 `Codec2Client` list AIDL stores only, and the QTI store is AIDL only, so two
@@ -143,12 +161,32 @@ services bridge the HIDL blobs:
   The original AIDL-backed buffers are kept by frame index and put back into
   each work item (done or flushed) before the AIDL listener converts it, as
   the copies have no AIDL `BufferPoolData`.
+  Every component of the store is wrapped for this (`HidlPoolComponent`), and
+  the framework creates the output block pools for the wrapper, not for the
+  component the Dolby blob holds. The Dolby component calls
+  `GetCodec2BlockPool()` with itself, so the service defines that function
+  (the executable comes first in the blobs' symbol lookup), swaps the
+  component for its wrapper and forwards to the `libcodec2_vndk` one. Without
+  it the component logs `GetCodec2BlockPool failed` and has no output pool.
+  The store binder is also held by a local reference in `main()`; only remote
+  references kept it alive before, and it was freed under a transaction
+  (`AIBinder_getUserData()` crash on a null vtable). The code that dropped the
+  extra reference has not been identified, so this guards against it.
 - `vendor.dolbyvision.media.c2-qti-hidl-service` (`codec2/QtiC2HidlStore.cpp`)
   loads `libqcodec2_core.so` and serves the QTI store over HIDL
   `IComponentStore/default`, which is where `c2.dolby.client` looks for the
   hardware decoder. The framework never lists it. It calls the store factory
   through vtable slot 2, so it depends on the layout of the vendor
-  `libqcodec2_core.so`.
+  `libqcodec2_core.so`. With the AIDL HAL selected the platform creates AIDL
+  bufferpool block pools, which the HIDL listener cannot send (the first frame
+  fails with `BufferPoolData unavailable in a block` and `received corrupted
+  work items`), so the bridge calls `ForceCodec2HidlBufferPool()` at startup.
+  That function comes from `frameworks/av`, which has to provide it.
+
+The two services restart together (`onrestart` in both rc files). When either
+process dies the other keeps HIDL bufferpool connections and components bound
+to the dead peer, and the next instance crashes in
+`BufferInvalidationListener::getInvalidations()` on the first returned block.
 
 `c2.dolby.client` imports `objcpy()` under its old, pre-template mangled name.
 `libcodec2_shim` (`hardware/lineage/compat`) exports it and forwards to the
@@ -166,6 +204,13 @@ Device wiring, in addition to the audio steps below:
   runs in the Codec2 EGL pipeline, not in `libsdmextension`)
 - `mediacodec` may reach the framework sensor service (LightSense, ambient
   adaptive tone mapping), see `sepolicy/vendor/mediacodec.te`
+
+Not shipped: `dvs-hal-service` and `vendor.dolby.dvs@1.0` (the HIDL `IDvs`
+service that tracks active Dolby Vision processors and sets
+`persist.vendor.dolbyv.mode`). The marble `libdolbyvision` embeds the `IDvs`
+client stubs, but nothing here provides the service or its sepolicy. Whether
+playback needs it is not confirmed. `logcat | grep -iE "dvs|dolbyv"` shows if
+the lookup fails.
 
 Known issue: the QTI decoder can reject the output format the Dolby client
 sets. It logs `QC2V4l2Codec: ? is not a supported pixel format!` for format 34
